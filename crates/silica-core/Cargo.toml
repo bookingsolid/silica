@@ -1,0 +1,9 @@
+[package]
+name = "silica-core"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency RV32IM RISC-V CPU, L1 cache simulator, and Copy-on-Write time-travel engine for SILICA."
+
+[dependencies]
+# Intentionally zero external dependencies!
+# Keeps compilation instant, guarantees portability to wasm32, and proves every systems primitive is built from scratch.

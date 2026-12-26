@@ -1,0 +1,11 @@
+[package]
+name = "silica-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency raw C-ABI WebAssembly bridge for SILICA."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+silica-core = { path = "../silica-core" }

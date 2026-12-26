@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/silica-core",
+    "crates/silica-wasm",
+]
+resolver = "2"
+
+[profile.release]
+# Optimize aggressively for runtime speed & compact WASM binary size.
+opt-level = 3
+lto = true
+codegen-units = 1
