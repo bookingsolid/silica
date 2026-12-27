@@ -1,26 +1,32 @@
-//! Unified SILICA Virtual Machine with Deterministic Copy-on-Write Time-Travel Debugging.
+//! Unified SILICA Virtual Machine with Bounded Copy-on-Write Time-Travel Debugging.
 //!
 //! Combines:
 //! - `Cpu` (RV32IM core)
-//! - `Memory` (1 MiB 4 KiB CoW paged RAM + 128x128 MMIO display + GPU heat buffer)
-//! - `L1Cache` (configurable set-associative cache simulator)
-//! - **Time-Travel Engine**:
-//!   - Periodic O(1) Copy-on-Write keyframes every `keyframe_interval` cycles.
-//!   - Bounded reverse delta ring buffer for instant O(1) `step_back()`.
-//!   - Deterministic replay of user-injected Cosmic-Ray bit flips when scrubbing across time!
+//! - `Memory` (1 MiB 4 KiB CoW paged RAM + 128×128 MMIO display + heat buffer)
+//! - `L1Cache` (configurable set-associative LRU cache with O(1) undo records)
+//! - **Bounded CoW Time-Travel Engine**:
+//!   - Captures O(1) Copy-on-Write keyframes every `keyframe_interval` cycles.
+//!   - Bounds total stored keyframes to `MAX_KEYFRAMES` via exponential interval-doubling
+//!     thinning so memory and execution throughput remain constant even across 50M+ cycles.
+//!   - Maintains a bounded reverse delta ring buffer reversing CPU, RAM, and L1 cache
+//!     state in exact O(1) time.
+//!   - Deterministically replays user-injected single-bit faults when scrubbing across time.
 
 use std::collections::VecDeque;
 
 use crate::asm::{assemble, AsmError, AssembledProgram};
-use crate::cache::{CacheConfig, CacheOutcome, L1Cache};
+use crate::cache::{AccessKind, CacheConfig, CacheOutcome, CacheUndo, L1Cache};
 use crate::cpu::{Cpu, CpuState, CpuTrap, StepDelta};
 use crate::elf::{load_elf32, ElfError, LoadedElf};
 use crate::memory::{Memory, MemoryError, MemorySnapshot};
 
-/// Default cycles between O(1) Copy-on-Write keyframes.
+/// Default initial cycle spacing between Copy-on-Write keyframes.
 pub const DEFAULT_KEYFRAME_INTERVAL: u64 = 4096;
 
-/// Max number of recent `StepDelta` entries kept for O(1) reverse single-stepping.
+/// Hard cap on stored keyframes; when exceeded, interval doubles and odd keyframes are pruned.
+pub const MAX_KEYFRAMES: usize = 256;
+
+/// Max number of recent cycles kept for O(1) reverse single-stepping.
 const MAX_DELTA_LOG: usize = 65_536;
 
 /// A Copy-on-Write checkpoint of the entire machine at a specific cycle.
@@ -32,7 +38,15 @@ struct Keyframe {
     cache: L1Cache,
 }
 
-/// Recorded user-injected Cosmic-Ray bit flip, replayed deterministically on timeline seek!
+/// Complete O(1) undo record for a single executed cycle (CPU + RAM + exact L1 cache state).
+#[derive(Debug, Clone, Copy)]
+struct TimelineStep {
+    cpu: StepDelta,
+    ifetch_cache: CacheUndo,
+    data_cache: Option<CacheUndo>,
+}
+
+/// Recorded single-bit fault applied upon reaching `cycle` (deterministically replayed on seek).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaultEvent {
     pub cycle: u64,
@@ -40,25 +54,38 @@ pub struct FaultEvent {
     pub bit: u8,
 }
 
-/// The complete SILICA Execution Microscope machine.
+/// Errors returned when attempting to inject a fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultError {
+    MachineStopped,
+    Memory(MemoryError),
+}
+
+impl std::fmt::Display for FaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            FaultError::MachineStopped => {
+                write!(f, "Cannot inject fault while CPU is halted or trapped — rewind first")
+            }
+            FaultError::Memory(MemoryError::OutOfBounds { addr, .. }) => {
+                write!(f, "Fault address 0x{addr:08x} is out of bounds")
+            }
+        }
+    }
+}
+
+/// Complete SILICA virtual machine with exact time-travel debugging.
 pub struct SilicaMachine {
     pub cpu: Cpu,
     pub mem: Memory,
     pub cache: L1Cache,
-    /// Interval (in cycles) between CoW keyframes.
+    base_keyframe_interval: u64,
     keyframe_interval: u64,
-    /// Sorted list of CoW keyframes (`keyframes[0]` is always cycle 0).
     keyframes: Vec<Keyframe>,
-    /// Recent instruction deltas for O(1) single-step backward.
-    delta_log: VecDeque<StepDelta>,
-    /// Highest cycle reached so far (defines the scrubber's max range).
+    delta_log: VecDeque<TimelineStep>,
     pub max_cycle_reached: u64,
-    /// Deterministic log of Cosmic-Ray bit flips injected at specific cycles.
     pub faults: Vec<FaultEvent>,
-    /// Last trap encountered (if execution halted or faulted).
     pub last_trap: Option<CpuTrap>,
-    /// Cached count of unique CoW 4 KiB pages across keyframes (recomputed only when keyframes change).
-    cached_cow_pages: usize,
 }
 
 impl Default for SilicaMachine {
@@ -73,35 +100,33 @@ impl SilicaMachine {
     }
 
     pub fn with_config(cache_cfg: CacheConfig, keyframe_interval: u64) -> Self {
-        let cpu = Cpu::new();
-        let mem = Memory::new();
-        let cache = L1Cache::new(cache_cfg);
+        let base_interval = keyframe_interval.max(64);
         let mut machine = Self {
-            cpu,
-            mem,
-            cache,
-            keyframe_interval: keyframe_interval.max(64),
+            cpu: Cpu::new(),
+            mem: Memory::new(),
+            cache: L1Cache::new(cache_cfg),
+            base_keyframe_interval: base_interval,
+            keyframe_interval: base_interval,
             keyframes: Vec::new(),
             delta_log: VecDeque::with_capacity(1024),
             max_cycle_reached: 0,
             faults: Vec::new(),
             last_trap: None,
-            cached_cow_pages: 1,
         };
         machine.reset_timeline();
         machine
     }
 
-    /// Loads assembly source code, resets the CPU/cache/timeline, and captures Keyframe #0.
+    /// Atomically assembles and loads RISC-V assembly; on error, preserves current machine state.
     pub fn load_assembly(&mut self, source: &str) -> Result<AssembledProgram, AsmError> {
         let prog = assemble(source, 0)?;
-        self.mem = Memory::new();
-        self.mem
-            .load_bytes(0, &prog.bytes)
-            .map_err(|_| AsmError {
-                line: 1,
-                message: "Assembled program exceeds 1 MiB RAM".into(),
-            })?;
+        let mut next_mem = Memory::new();
+        next_mem.load_bytes(0, &prog.bytes).map_err(|_| AsmError {
+            line: 1,
+            message: "Assembled program exceeds 1 MiB RAM".into(),
+        })?;
+
+        self.mem = next_mem;
         self.cpu.reset(prog.entry_pc);
         self.cache.reset();
         self.faults.clear();
@@ -110,10 +135,12 @@ impl SilicaMachine {
         Ok(prog)
     }
 
-    /// Loads a real ELF32 RISC-V binary, resets the CPU/cache/timeline, and captures Keyframe #0.
+    /// Atomically validates and loads an ELF32 RISC-V binary; on error, preserves current state.
     pub fn load_elf(&mut self, bytes: &[u8]) -> Result<LoadedElf, ElfError> {
-        self.mem = Memory::new();
-        let loaded = load_elf32(bytes, &mut self.mem)?;
+        let mut next_mem = Memory::new();
+        let loaded = load_elf32(bytes, &mut next_mem)?;
+
+        self.mem = next_mem;
         self.cpu.reset(loaded.entry_pc);
         self.cache.reset();
         self.faults.clear();
@@ -123,10 +150,9 @@ impl SilicaMachine {
     }
 
     /// Reconfigures the L1 cache live and replays from cycle 0 to `current_cycle` so cache stats
-    /// stay 100% consistent with the new cache geometry!
+    /// reflect the new geometry deterministically.
     pub fn reconfigure_cache(&mut self, cfg: CacheConfig) {
         let target = self.cpu.state.cycle;
-        // Restore initial cycle-0 state, swap cache config, rebuild keyframes cleanly.
         if let Some(kf0) = self.keyframes.first().cloned() {
             self.cpu.state = kf0.cpu;
             self.mem.restore(&kf0.mem);
@@ -134,19 +160,35 @@ impl SilicaMachine {
         self.cache.reconfigure(cfg);
         self.last_trap = None;
         self.reset_timeline();
+        self.apply_faults_at(0);
         if target > 0 {
-            let _ = self.seek(target);
+            self.seek(target);
         }
     }
 
-    /// Resets timeline history and saves Keyframe #0 at the current state.
+    /// Returns `true` if execution stopped due to a synchronous CPU fault (not normal `ECALL` halt).
+    pub fn is_trapped(&self) -> bool {
+        matches!(self.last_trap, Some(t) if t != CpuTrap::Halted)
+    }
+
+    /// Human-readable description of the active trap, if any.
+    pub fn trap_message(&self) -> Option<String> {
+        match self.last_trap {
+            Some(t) if t != CpuTrap::Halted => Some(t.to_string()),
+            _ => None,
+        }
+    }
+
     fn reset_timeline(&mut self) {
         self.keyframes.clear();
         self.delta_log.clear();
+        self.keyframe_interval = self.base_keyframe_interval;
         self.max_cycle_reached = self.cpu.state.cycle;
         self.push_keyframe();
     }
 
+    /// Captures an O(1) CoW keyframe without scanning or sorting page pointers in the hot path.
+    /// When `MAX_KEYFRAMES` is reached, doubles `keyframe_interval` and prunes odd keyframes.
     fn push_keyframe(&mut self) {
         let cycle = self.cpu.state.cycle;
         if let Some(last) = self.keyframes.last() {
@@ -160,81 +202,109 @@ impl SilicaMachine {
             mem: self.mem.snapshot(),
             cache: self.cache.clone(),
         });
-        self.recompute_cow_pages();
+        if self.keyframes.len() > MAX_KEYFRAMES {
+            self.thin_keyframes();
+        }
     }
 
-    fn recompute_cow_pages(&mut self) {
-        let mut ptrs: Vec<*const [u8; crate::memory::PAGE_SIZE]> =
-            Vec::with_capacity(self.keyframes.len() * crate::memory::NUM_PAGES);
-        for kf in &self.keyframes {
-            for p in &kf.mem.pages {
-                ptrs.push(std::rc::Rc::as_ptr(p));
+    fn thin_keyframes(&mut self) {
+        self.keyframe_interval = self.keyframe_interval.saturating_mul(2);
+        let mut thinned = Vec::with_capacity(MAX_KEYFRAMES / 2 + 2);
+        for (i, kf) in self.keyframes.drain(..).enumerate() {
+            if i == 0 || i % 2 == 0 {
+                thinned.push(kf);
             }
         }
-        ptrs.sort_unstable();
-        ptrs.dedup();
-        self.cached_cow_pages = ptrs.len().max(1);
+        self.keyframes = thinned;
     }
 
-    /// Executes 1 instruction forward, updating L1 cache, GPU heat telemetry, and time-travel logs.
-    pub fn step(&mut self) -> Result<StepDelta, CpuTrap> {
-        let cur_cycle = self.cpu.state.cycle;
-
-        // Deterministically replay any Cosmic-Ray fault scheduled for this exact cycle.
+    fn apply_faults_at(&mut self, cycle: u64) {
         for i in 0..self.faults.len() {
-            if self.faults[i].cycle == cur_cycle {
+            if self.faults[i].cycle == cycle {
                 let f = self.faults[i];
                 let _ = self.mem.flip_bit(f.addr, f.bit);
             }
         }
+    }
 
-        // Simulate L1 instruction fetch cache lookup.
-        let fetch_pc = self.cpu.state.pc;
-        if let CacheOutcome::Miss { .. } = self.cache.access(fetch_pc) {
-            self.mem.mark_cache_miss(fetch_pc);
+    fn unapply_faults_at(&mut self, cycle: u64) {
+        for i in (0..self.faults.len()).rev() {
+            if self.faults[i].cycle == cycle {
+                let f = self.faults[i];
+                let _ = self.mem.flip_bit_raw(f.addr, f.bit);
+            }
+        }
+    }
+
+    /// Executes one instruction forward, updating L1 cache, heat telemetry, and time-travel logs.
+    pub fn step(&mut self) -> Result<StepDelta, CpuTrap> {
+        if let Some(trap) = self.last_trap {
+            return Err(trap);
+        }
+        if self.cpu.state.halted {
+            return Err(CpuTrap::Halted);
         }
 
-        // Execute the instruction on the RV32IM core.
+        let fetch_pc = self.cpu.state.pc;
+        let (ifetch_outcome, ifetch_undo) = self
+            .cache
+            .access_with_undo(fetch_pc, AccessKind::Instruction);
+
         let delta = match self.cpu.step(&mut self.mem) {
             Ok(d) => d,
             Err(trap) => {
+                // Roll back the speculative instruction fetch cache update so state stays exact on trap.
+                self.cache.undo(&ifetch_undo);
                 self.last_trap = Some(trap);
                 return Err(trap);
             }
         };
 
-        // Simulate L1 data cache lookup for loads and stores.
-        if let Some(addr) = delta.mem_read_addr {
-            if let CacheOutcome::Miss { .. } = self.cache.access(addr) {
-                self.mem.mark_cache_miss(addr);
-            }
-        }
-        if let Some(mw) = delta.mem_write {
-            if let CacheOutcome::Miss { .. } = self.cache.access(mw.addr) {
-                self.mem.mark_cache_miss(mw.addr);
-            }
+        if let CacheOutcome::Miss { .. } = ifetch_outcome {
+            self.mem.mark_cache_miss(fetch_pc);
         }
 
-        // Record O(1) reverse delta (ring-bounded).
+        // Simulate L1 data cache access for loads and stores (recording exact O(1) undo).
+        let mut data_cache_undo = None;
+        if let Some(addr) = delta.mem_read_addr {
+            let (outcome, undo) = self.cache.access_with_undo(addr, AccessKind::Data);
+            if let CacheOutcome::Miss { .. } = outcome {
+                self.mem.mark_cache_miss(addr);
+            }
+            data_cache_undo = Some(undo);
+        } else if let Some(mw) = delta.mem_write {
+            let (outcome, undo) = self.cache.access_with_undo(mw.addr, AccessKind::Data);
+            if let CacheOutcome::Miss { .. } = outcome {
+                self.mem.mark_cache_miss(mw.addr);
+            }
+            data_cache_undo = Some(undo);
+        }
+
         if self.delta_log.len() >= MAX_DELTA_LOG {
             self.delta_log.pop_front();
         }
-        self.delta_log.push_back(delta);
+        self.delta_log.push_back(TimelineStep {
+            cpu: delta,
+            ifetch_cache: ifetch_undo,
+            data_cache: data_cache_undo,
+        });
 
         let new_cycle = self.cpu.state.cycle;
         if new_cycle > self.max_cycle_reached {
             self.max_cycle_reached = new_cycle;
         }
 
-        // Capture an O(1) Copy-on-Write keyframe every `keyframe_interval` cycles.
-        if new_cycle % self.keyframe_interval == 0 {
+        // Deterministically apply any faults scheduled at `new_cycle` before capturing a keyframe.
+        self.apply_faults_at(new_cycle);
+
+        if new_cycle.is_multiple_of(self.keyframe_interval) {
             self.push_keyframe();
         }
 
         Ok(delta)
     }
 
-    /// Runs up to `count` cycles forward, returning the number of instructions actually executed.
+    /// Runs up to `count` cycles forward, returning the number of instructions executed.
     pub fn run_cycles(&mut self, count: u64) -> u64 {
         let mut executed = 0;
         for _ in 0..count {
@@ -246,45 +316,41 @@ impl SilicaMachine {
         executed
     }
 
-    /// Steps backward by 1 cycle. Uses O(1) delta undo when available and no fault boundary
-    /// was crossed; otherwise seamlessly falls back to `seek(cycle - 1)`.
+    /// Steps backward by 1 cycle with exact O(1) restoration of CPU, RAM, L1 cache, and faults.
     pub fn step_back(&mut self) -> bool {
         let cur = self.cpu.state.cycle;
         if cur == 0 {
             return false;
         }
-        let target = cur - 1;
-        let has_fault_at_target = self.faults.iter().any(|f| f.cycle == target);
 
-        // Fast O(1) path if no fault happened at `target` and we have the delta in memory.
-        // Note: L1 cache stats are only exact on forward replay, so if cache stats precision
-        // is desired after stepping back, seek() replays cleanly from the nearest keyframe.
-        // Here we use O(1) CPU+RAM undo when `target` is within the delta log and no fault occurred.
-        if !has_fault_at_target {
-            if let Some(delta) = self.delta_log.pop_back() {
-                self.cpu.undo(&delta, &mut self.mem);
-                self.last_trap = None;
-                return true;
+        // Clear any trap that occurred at `cur` without advancing `cycle`, then unwind cycle `cur`.
+        if let Some(step) = self.delta_log.pop_back() {
+            self.unapply_faults_at(cur);
+            if let Some(dc) = step.data_cache {
+                self.cache.undo(&dc);
             }
+            self.cache.undo(&step.ifetch_cache);
+            self.cpu.undo(&step.cpu, &mut self.mem);
+            self.last_trap = None;
+            return true;
         }
 
-        self.seek(target);
+        self.seek(cur - 1);
         true
     }
 
-    /// Scrubs deterministically to ANY target cycle in `[0, ∞)` using CoW keyframes + fast replay!
+    /// Scrubs deterministically to any cycle using bounded CoW keyframes and fast replay.
     pub fn seek(&mut self, target_cycle: u64) {
-        if target_cycle == self.cpu.state.cycle {
+        if target_cycle == self.cpu.state.cycle && self.last_trap.is_none() {
             return;
         }
 
-        // If moving forward from the current position, just step forward!
-        if target_cycle > self.cpu.state.cycle && self.last_trap.is_none() {
+        if target_cycle > self.cpu.state.cycle && self.last_trap.is_none() && !self.cpu.state.halted
+        {
             self.run_cycles(target_cycle - self.cpu.state.cycle);
             return;
         }
 
-        // Find the latest CoW keyframe with `kf.cycle <= target_cycle` via binary search.
         let kf_idx = match self
             .keyframes
             .binary_search_by_key(&target_cycle, |kf| kf.cycle)
@@ -300,39 +366,60 @@ impl SilicaMachine {
         self.delta_log.clear();
         self.last_trap = None;
 
-        // Fast-forward from the keyframe to `target_cycle`!
+        // Keyframe 0 is always captured before cycle-0 faults; apply any cycle-0 faults now.
+        if kf.cycle == 0 {
+            self.apply_faults_at(0);
+        }
+
         let remaining = target_cycle.saturating_sub(self.cpu.state.cycle);
         if remaining > 0 {
             self.run_cycles(remaining);
         }
     }
 
-    /// Cosmic-Ray Fault Injection: injects a deterministic single-bit flip at the current cycle!
-    /// Truncates future keyframes past this cycle so time-travel scrubbing stays 100% consistent.
-    pub fn inject_bit_flip(&mut self, addr: u32, bit: u8) -> Result<(u8, u8), MemoryError> {
+    /// Injects a deterministic single-bit fault at the current live cycle.
+    /// Rejects injection when halted or trapped so faults cannot silently no-op or toggle.
+    pub fn inject_bit_flip(&mut self, addr: u32, bit: u8) -> Result<(u8, u8), FaultError> {
+        if self.cpu.state.halted || self.last_trap.is_some() {
+            return Err(FaultError::MachineStopped);
+        }
+
         let cycle = self.cpu.state.cycle;
-        // Truncate any stale future keyframes beyond `cycle` since the timeline just forked!
-        self.keyframes.retain(|kf| kf.cycle <= cycle);
+        let flipped = self.mem.flip_bit(addr, bit).map_err(FaultError::Memory)?;
+
+        // Truncate future keyframes (and any keyframe at `cycle > 0` captured pre-fault)
+        // so scrubbing backward and replaying past `cycle` deterministically re-applies the fault.
+        self.keyframes.retain(|kf| kf.cycle < cycle || kf.cycle == 0);
         self.faults.retain(|f| f.cycle <= cycle);
         self.max_cycle_reached = cycle;
 
-        // Record the fault at `cycle` so replaying from an earlier keyframe re-applies it!
         self.faults.push(FaultEvent { cycle, addr, bit });
-
-        // Note: `step()` applies faults scheduled for `cur_cycle` right before executing that cycle.
-        // We preview the flip result without double-applying by reading the current byte.
-        let old = self.mem.read_u8_raw(addr)?;
-        let new = old ^ (1u8 << (bit & 7));
-        Ok((old, new))
+        Ok(flipped)
     }
 
-    /// Number of CoW keyframes currently stored in memory (for the Profiler HUD).
     pub fn keyframe_count(&self) -> usize {
         self.keyframes.len()
     }
 
-    /// Returns cached unique 4 KiB pages allocated across ALL keyframes in O(1) time!
+    pub fn keyframe_interval(&self) -> u64 {
+        self.keyframe_interval
+    }
+
+    /// Computes distinct 4 KiB CoW pages across stored keyframes on demand (never in `step()`).
     pub fn total_cow_unique_pages(&self) -> usize {
-        self.cached_cow_pages.max(self.mem.unique_page_count())
+        let mut ptrs: Vec<*const [u8; crate::memory::PAGE_SIZE]> =
+            Vec::with_capacity((self.keyframes.len() + 1) * crate::memory::NUM_PAGES);
+        for kf in &self.keyframes {
+            for p in &kf.mem.pages {
+                ptrs.push(std::rc::Rc::as_ptr(p));
+            }
+        }
+        let live_snap = self.mem.snapshot();
+        for p in &live_snap.pages {
+            ptrs.push(std::rc::Rc::as_ptr(p));
+        }
+        ptrs.sort_unstable();
+        ptrs.dedup();
+        ptrs.len()
     }
 }

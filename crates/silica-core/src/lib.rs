@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(mem.read_u32_raw(MMIO_FB_BASE).unwrap(), 0xFF00_CCFF);
     }
 
-    // --- MILESTONE 2 TESTS ---
+    // --- CACHE, ELF, ASSEMBLER & TIME-TRAVEL TESTS ---
 
     #[test]
     fn test_l1_cache_direct_mapped_vs_associative_conflict_misses() {

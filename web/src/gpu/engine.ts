@@ -79,6 +79,15 @@ export class SilicaRenderer {
   private startTime = performance.now();
   private lastGpuMs = 0;
 
+  // Pre-allocated uniform staging buffers (reused across frames without per-frame allocations)
+  private readonly decayUniformBufData = new ArrayBuffer(16);
+  private readonly decayUniformView = new DataView(this.decayUniformBufData);
+  private readonly uniform2DBufData = new ArrayBuffer(64);
+  private readonly uniform2DView = new DataView(this.uniform2DBufData);
+  private readonly uniform3DBufData = new ArrayBuffer(80);
+  private readonly uniform3DMvpView = new Float32Array(this.uniform3DBufData, 0, 16);
+  private readonly uniform3DView = new DataView(this.uniform3DBufData);
+
   private constructor(canvas: HTMLCanvasElement, backend: 'webgpu' | 'canvas2d') {
     this.canvas = canvas;
     this.backend = backend;
@@ -286,12 +295,11 @@ export class SilicaRenderer {
 
   public clearThermal(): void {
     if (this.backend === 'webgpu' && this.device && this.computePipeline && this.computeBindGroup) {
-      const clearUniform = new ArrayBuffer(16);
-      const dv = new DataView(clearUniform);
-      dv.setFloat32(0, 0.94, true);
-      dv.setFloat32(4, 0.999, true);
-      dv.setUint32(8, 1, true);
-      this.device.queue.writeBuffer(this.decayUniformBuf!, 0, clearUniform);
+      this.decayUniformView.setFloat32(0, 0.94, true);
+      this.decayUniformView.setFloat32(4, 0.999, true);
+      this.decayUniformView.setUint32(8, 1, true);
+      this.decayUniformView.setUint32(12, 0, true);
+      this.device.queue.writeBuffer(this.decayUniformBuf!, 0, this.decayUniformBufData);
 
       const enc = this.device.createCommandEncoder();
       const pass = enc.beginComputePass();
@@ -302,6 +310,13 @@ export class SilicaRenderer {
       this.device.queue.submit([enc.finish()]);
     } else if (this.fallbackThermal) {
       this.fallbackThermal.fill(0);
+    }
+  }
+
+  /** Awaits full GPU queue completion (used by benchmarks to time actual GPU work, not submission). */
+  public async waitGpuDone(): Promise<void> {
+    if (this.device) {
+      await this.device.queue.onSubmittedWorkDone();
     }
   }
 
@@ -385,13 +400,11 @@ export class SilicaRenderer {
       );
     }
 
-    const decayData = new ArrayBuffer(16);
-    const dv = new DataView(decayData);
-    dv.setFloat32(0, hasNewHeat ? 0.935 : 0.965, true);
-    dv.setFloat32(4, 0.9994, true);
-    dv.setUint32(8, 0, true);
-    dv.setUint32(12, hasNewHeat ? 1 : 0, true);
-    device.queue.writeBuffer(this.decayUniformBuf!, 0, decayData);
+    this.decayUniformView.setFloat32(0, hasNewHeat ? 0.935 : 0.965, true);
+    this.decayUniformView.setFloat32(4, 0.9994, true);
+    this.decayUniformView.setUint32(8, 0, true);
+    this.decayUniformView.setUint32(12, hasNewHeat ? 1 : 0, true);
+    device.queue.writeBuffer(this.decayUniformBuf!, 0, this.decayUniformBufData);
 
     const encoder = device.createCommandEncoder();
 
@@ -412,8 +425,7 @@ export class SilicaRenderer {
           ? hilbertD2XY(GRID_SIZE, pcWord)
           : [pcWord & 511, pcWord >>> 9];
 
-      const uBuf = new ArrayBuffer(64);
-      const uv = new DataView(uBuf);
+      const uv = this.uniform2DView;
       uv.setFloat32(0, this.canvas.width, true);
       uv.setFloat32(4, this.canvas.height, true);
       uv.setFloat32(8, this.camera.panX, true);
@@ -426,7 +438,7 @@ export class SilicaRenderer {
       uv.setFloat32(36, this.hoverCell ? this.hoverCell[1] : -1, true);
       uv.setFloat32(40, elapsed, true);
       uv.setUint32(44, this.faultMode ? 1 : 0, true);
-      device.queue.writeBuffer(this.uniform2DBuf!, 0, uBuf);
+      device.queue.writeBuffer(this.uniform2DBuf!, 0, this.uniform2DBufData);
 
       const rPass = encoder.beginRenderPass({
         colorAttachments: [
@@ -461,13 +473,11 @@ export class SilicaRenderer {
         this.camera.pitch,
         this.camera.distance,
       );
-      const uBuf = new ArrayBuffer(80);
-      new Float32Array(uBuf, 0, 16).set(mvp);
-      const dv3 = new DataView(uBuf);
-      dv3.setUint32(64, this.layoutMode === 'hilbert' ? 0 : 1, true);
-      dv3.setFloat32(68, elapsed, true);
-      dv3.setFloat32(72, 0.62, true);
-      device.queue.writeBuffer(this.uniform3DBuf!, 0, uBuf);
+      this.uniform3DMvpView.set(mvp);
+      this.uniform3DView.setUint32(64, this.layoutMode === 'hilbert' ? 0 : 1, true);
+      this.uniform3DView.setFloat32(68, elapsed, true);
+      this.uniform3DView.setFloat32(72, 0.62, true);
+      device.queue.writeBuffer(this.uniform3DBuf!, 0, this.uniform3DBufData);
 
       const rPass = encoder.beginRenderPass({
         colorAttachments: [

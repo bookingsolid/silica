@@ -1,38 +1,60 @@
-//! Spec-compliant RV32IM CPU execution core.
+//! RV32IM CPU execution core with O(1) reverse delta generation.
 //!
-//! Each `step()` executes exactly one 32-bit RISC-V instruction and returns a
-//! compact `StepDelta` describing the exact state change (previous PC, register
-//! written, or memory bytes overwritten). That `StepDelta` is what powers our
-//! O(1) reverse time-travel debugger in Milestone 2!
+//! Each `step()` executes a single 32-bit RISC-V instruction and returns a compact
+//! `StepDelta` recording the exact state transition (previous PC, modified register,
+//! and overwritten memory bytes) to support exact O(1) backward stepping.
 
 use crate::decode::{decode, Instruction};
 use crate::memory::{Memory, MemoryError, RAM_SIZE};
 
-/// Errors that can halt CPU execution.
+/// Synchronous exceptions and halt conditions that stop CPU execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuTrap {
     Halted,
     IllegalInstruction { pc: u32, word: u32 },
+    InstructionAddressMisaligned { pc: u32, target: u32 },
     MemoryFault { pc: u32, err: MemoryError },
 }
 
+impl std::fmt::Display for CpuTrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            CpuTrap::Halted => write!(f, "CPU halted (ECALL/EBREAK)"),
+            CpuTrap::IllegalInstruction { pc, word } => {
+                write!(f, "Illegal instruction 0x{word:08x} at PC 0x{pc:08x}")
+            }
+            CpuTrap::InstructionAddressMisaligned { pc, target } => {
+                write!(
+                    f,
+                    "Misaligned instruction target 0x{target:08x} at PC 0x{pc:08x}"
+                )
+            }
+            CpuTrap::MemoryFault { pc, err } => match err {
+                MemoryError::OutOfBounds { addr, size } => write!(
+                    f,
+                    "Out-of-bounds {size}-byte memory access at 0x{addr:08x} (PC 0x{pc:08x})"
+                ),
+            },
+        }
+    }
+}
+
 /// Compact undo record emitted by every executed instruction.
-/// Allows exact O(1) reversal of any single CPU cycle!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepDelta {
     /// Program counter before this instruction executed.
     pub prev_pc: u32,
     /// Register index modified (0 means no register changed, since x0 is hardwired 0).
     pub reg_written: u8,
-    /// Value that was in `reg_written` before this instruction.
+    /// Value held in `reg_written` prior to this instruction.
     pub prev_reg_val: u32,
     /// Memory write undo info, if this instruction stored to RAM/MMIO.
     pub mem_write: Option<MemWriteDelta>,
-    /// Memory read address, if this instruction loaded from RAM/MMIO (for L1 cache sim).
+    /// Memory read address, if this instruction loaded from RAM/MMIO.
     pub mem_read_addr: Option<u32>,
 }
 
-/// Captures the exact previous bytes before a store instruction (1, 2, or 4 bytes).
+/// Captures the exact previous bytes overwritten by a store instruction (1, 2, or 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemWriteDelta {
     pub addr: u32,
@@ -40,7 +62,7 @@ pub struct MemWriteDelta {
     pub prev_val: u32,
 }
 
-/// Pure CPU register state (trivially copyable in 144 bytes for CoW keyframes!).
+/// Architectural RV32I register and control state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuState {
     pub regs: [u32; 32],
@@ -69,7 +91,7 @@ impl CpuState {
     }
 }
 
-/// The RV32IM CPU core.
+/// RV32IM CPU core.
 pub struct Cpu {
     pub state: CpuState,
 }
@@ -97,8 +119,7 @@ impl Cpu {
         self.state.regs[(idx & 31) as usize]
     }
 
-    /// Writes a register, enforcing RISC-V's rule that `x0` is always 0,
-    /// and records the previous value in `delta`.
+    /// Writes a register while enforcing RISC-V's hardwired `x0 == 0` rule.
     #[inline]
     fn write_reg(&mut self, rd: u8, val: u32, delta: &mut StepDelta) {
         let idx = (rd & 31) as usize;
@@ -116,6 +137,10 @@ impl Cpu {
         }
 
         let pc = self.state.pc;
+        if (pc & 3) != 0 {
+            return Err(CpuTrap::InstructionAddressMisaligned { pc, target: pc });
+        }
+
         let word = mem
             .read_u32(pc)
             .map_err(|err| CpuTrap::MemoryFault { pc, err })?;
@@ -140,14 +165,20 @@ impl Cpu {
                 self.write_reg(rd, pc.wrapping_add(imm as u32), &mut delta);
             }
 
-            // --- Jumps ---
+            // --- Jumps (RV32I without C-extension traps on 4-byte misaligned targets) ---
             Instruction::Jal { rd, imm } => {
+                let target = pc.wrapping_add(imm as u32);
+                if (target & 3) != 0 {
+                    return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                }
                 self.write_reg(rd, pc.wrapping_add(4), &mut delta);
-                next_pc = pc.wrapping_add(imm as u32);
+                next_pc = target;
             }
             Instruction::Jalr { rd, rs1, imm } => {
-                // RISC-V spec: target = (rs1 + imm) & !1; read rs1 BEFORE writing rd (in case rd == rs1).
                 let target = self.reg(rs1).wrapping_add(imm as u32) & !1;
+                if (target & 3) != 0 {
+                    return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                }
                 self.write_reg(rd, pc.wrapping_add(4), &mut delta);
                 next_pc = target;
             }
@@ -155,32 +186,56 @@ impl Cpu {
             // --- Conditional Branches ---
             Instruction::Beq { rs1, rs2, imm } => {
                 if self.reg(rs1) == self.reg(rs2) {
-                    next_pc = pc.wrapping_add(imm as u32);
+                    let target = pc.wrapping_add(imm as u32);
+                    if (target & 3) != 0 {
+                        return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                    }
+                    next_pc = target;
                 }
             }
             Instruction::Bne { rs1, rs2, imm } => {
                 if self.reg(rs1) != self.reg(rs2) {
-                    next_pc = pc.wrapping_add(imm as u32);
+                    let target = pc.wrapping_add(imm as u32);
+                    if (target & 3) != 0 {
+                        return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                    }
+                    next_pc = target;
                 }
             }
             Instruction::Blt { rs1, rs2, imm } => {
                 if (self.reg(rs1) as i32) < (self.reg(rs2) as i32) {
-                    next_pc = pc.wrapping_add(imm as u32);
+                    let target = pc.wrapping_add(imm as u32);
+                    if (target & 3) != 0 {
+                        return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                    }
+                    next_pc = target;
                 }
             }
             Instruction::Bge { rs1, rs2, imm } => {
                 if (self.reg(rs1) as i32) >= (self.reg(rs2) as i32) {
-                    next_pc = pc.wrapping_add(imm as u32);
+                    let target = pc.wrapping_add(imm as u32);
+                    if (target & 3) != 0 {
+                        return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                    }
+                    next_pc = target;
                 }
             }
             Instruction::Bltu { rs1, rs2, imm } => {
                 if self.reg(rs1) < self.reg(rs2) {
-                    next_pc = pc.wrapping_add(imm as u32);
+                    let target = pc.wrapping_add(imm as u32);
+                    if (target & 3) != 0 {
+                        return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                    }
+                    next_pc = target;
                 }
             }
             Instruction::Bgeu { rs1, rs2, imm } => {
                 if self.reg(rs1) >= self.reg(rs2) {
-                    next_pc = pc.wrapping_add(imm as u32);
+                    let target = pc.wrapping_add(imm as u32);
+                    if (target & 3) != 0 {
+                        return Err(CpuTrap::InstructionAddressMisaligned { pc, target });
+                    }
+                    next_pc = target;
                 }
             }
 
@@ -226,7 +281,7 @@ impl Cpu {
                 self.write_reg(rd, val as u32, &mut delta);
             }
 
-            // --- Stores (record previous memory bytes for O(1) time-travel undo!) ---
+            // --- Stores ---
             Instruction::Sb { rs1, rs2, imm } => {
                 let addr = self.reg(rs1).wrapping_add(imm as u32);
                 let prev = mem
@@ -337,7 +392,7 @@ impl Cpu {
                 self.write_reg(rd, self.reg(rs1) & self.reg(rs2), &mut delta);
             }
 
-            // --- RV32M Multiply / Divide (exact spec edge cases!) ---
+            // --- RV32M Multiply / Divide ---
             Instruction::Mul { rd, rs1, rs2 } => {
                 self.write_reg(rd, self.reg(rs1).wrapping_mul(self.reg(rs2)), &mut delta);
             }
@@ -369,9 +424,7 @@ impl Cpu {
                 self.write_reg(rd, res as u32, &mut delta);
             }
             Instruction::Divu { rd, rs1, rs2 } => {
-                let a = self.reg(rs1);
-                let b = self.reg(rs2);
-                let res = if b == 0 { u32::MAX } else { a / b };
+                let res = self.reg(rs1).checked_div(self.reg(rs2)).unwrap_or(u32::MAX);
                 self.write_reg(rd, res, &mut delta);
             }
             Instruction::Rem { rd, rs1, rs2 } => {
@@ -388,8 +441,7 @@ impl Cpu {
             }
             Instruction::Remu { rd, rs1, rs2 } => {
                 let a = self.reg(rs1);
-                let b = self.reg(rs2);
-                let res = if b == 0 { a } else { a % b };
+                let res = a.checked_rem(self.reg(rs2)).unwrap_or(a);
                 self.write_reg(rd, res, &mut delta);
             }
 
@@ -408,7 +460,7 @@ impl Cpu {
         Ok(delta)
     }
 
-    /// Reverses a single previously applied `StepDelta` in O(1) time!
+    /// Reverses a single previously applied `StepDelta` in O(1) time.
     pub fn undo(&mut self, delta: &StepDelta, mem: &mut Memory) {
         self.state.pc = delta.prev_pc;
         self.state.cycle = self.state.cycle.saturating_sub(1);

@@ -1,9 +1,8 @@
 /**
- * Zero-copy TypeScript client for `silica_wasm.wasm` (raw C-ABI WebAssembly).
+ * TypeScript C-ABI client for `silica_wasm.wasm`.
  *
  * Exposes direct TypedArray views over WebAssembly linear memory (`heat_map`,
- * `framebuffer`, `regs`) so WebGPU uploads happen with zero serialization and
- * zero JavaScript garbage-collection churn at 60 FPS.
+ * `framebuffer`, `regs`) to avoid JSON serialization across the JS/WASM boundary.
  */
 
 export interface DemoMeta {
@@ -26,6 +25,10 @@ export interface CacheStats {
   misses: number;
   evictions: number;
   hitRate: number;
+  dataAccesses: number;
+  dataHits: number;
+  dataMisses: number;
+  dataHitRate: number;
 }
 
 interface SilicaWasmExports {
@@ -52,6 +55,8 @@ interface SilicaWasmExports {
   silica_max_cycle(vm: number): number;
   silica_pc(vm: number): number;
   silica_halted(vm: number): number;
+  silica_trapped(vm: number): number;
+  silica_trap_message(vm: number): number;
   silica_heat_map_ptr(vm: number): number;
   silica_heat_map_len(): number;
   silica_clear_heat_map(vm: number): void;
@@ -61,6 +66,7 @@ interface SilicaWasmExports {
   silica_clear_framebuffer_dirty(vm: number): void;
   silica_regs_ptr(vm: number): number;
   silica_read_word(vm: number, addr: number): number;
+  silica_read_ram_bytes(vm: number, addr: number, len: number): number;
   silica_disasm_window(vm: number, centerPc: number, before: number, after: number): number;
   silica_inject_bit_flip(vm: number, addr: number, bit: number): number;
   silica_fault_count(vm: number): number;
@@ -69,6 +75,9 @@ interface SilicaWasmExports {
   silica_cache_hits(vm: number): number;
   silica_cache_misses(vm: number): number;
   silica_cache_evictions(vm: number): number;
+  silica_cache_data_accesses(vm: number): number;
+  silica_cache_data_hits(vm: number): number;
+  silica_cache_data_misses(vm: number): number;
   silica_keyframe_count(vm: number): number;
   silica_cow_unique_pages(vm: number): number;
 }
@@ -106,6 +115,13 @@ export class SilicaClient {
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
     return new SilicaClient(instance.exports as unknown as SilicaWasmExports, bytes.byteLength);
+  }
+
+  public dispose(): void {
+    if (this.vm !== 0) {
+      this.exports.silica_free(this.vm);
+      this.vm = 0;
+    }
   }
 
   private readUtf8(ptr: number, len: number): string {
@@ -203,7 +219,16 @@ export class SilicaClient {
     return this.exports.silica_halted(this.vm) !== 0;
   }
 
-  /** Zero-copy Uint32Array view directly into WASM linear memory (262,144 words). */
+  public trapped(): boolean {
+    return this.exports.silica_trapped(this.vm) !== 0;
+  }
+
+  public trapMessage(): string {
+    const len = this.exports.silica_trap_message(this.vm);
+    return this.readUtf8(this.exports.silica_scratch_ptr(this.vm), len);
+  }
+
+  /** Direct Uint32Array view over WASM linear memory (262,144 words). */
   public getHeatMapView(): Uint32Array {
     const ptr = this.exports.silica_heat_map_ptr(this.vm);
     return new Uint32Array(this.exports.memory.buffer, ptr, this.heatMapLen);
@@ -213,7 +238,7 @@ export class SilicaClient {
     this.exports.silica_clear_heat_map(this.vm);
   }
 
-  /** Zero-copy Uint8Array view directly into the 128x128 RGBA8888 MMIO framebuffer. */
+  /** Direct Uint8Array view over the 128×128 RGBA8888 MMIO framebuffer in WASM memory. */
   public getFramebufferView(): Uint8Array {
     const ptr = this.exports.silica_framebuffer_ptr(this.vm);
     return new Uint8Array(this.exports.memory.buffer, ptr, this.framebufferLen);
@@ -227,7 +252,7 @@ export class SilicaClient {
     this.exports.silica_clear_framebuffer_dirty(this.vm);
   }
 
-  /** Zero-copy Uint32Array view over the 32 RV32IM general-purpose registers. */
+  /** Direct Uint32Array view over the 32 RV32IM general-purpose registers. */
   public getRegsView(): Uint32Array {
     const ptr = this.exports.silica_regs_ptr(this.vm);
     return new Uint32Array(this.exports.memory.buffer, ptr, 32);
@@ -235,6 +260,13 @@ export class SilicaClient {
 
   public readWord(addr: number): number {
     return this.exports.silica_read_word(this.vm, addr >>> 0) >>> 0;
+  }
+
+  /** Copies `len` raw bytes from RAM at `addr` (used to feed identical binaries to the JS benchmark). */
+  public readRamCopy(addr: number, len: number): Uint8Array {
+    const n = this.exports.silica_read_ram_bytes(this.vm, addr >>> 0, len >>> 0);
+    const ptr = this.exports.silica_scratch_ptr(this.vm);
+    return new Uint8Array(this.exports.memory.buffer, ptr, n).slice();
   }
 
   public disasmWindow(centerPc: number, before = 5, after = 9): DisasmLine[] {
@@ -274,12 +306,19 @@ export class SilicaClient {
     const hits = this.exports.silica_cache_hits(this.vm);
     const misses = this.exports.silica_cache_misses(this.vm);
     const evictions = this.exports.silica_cache_evictions(this.vm);
+    const dataAccesses = this.exports.silica_cache_data_accesses(this.vm);
+    const dataHits = this.exports.silica_cache_data_hits(this.vm);
+    const dataMisses = this.exports.silica_cache_data_misses(this.vm);
     return {
       accesses,
       hits,
       misses,
       evictions,
       hitRate: accesses > 0 ? hits / accesses : 1,
+      dataAccesses,
+      dataHits,
+      dataMisses,
+      dataHitRate: dataAccesses > 0 ? dataHits / dataAccesses : 1,
     };
   }
 
