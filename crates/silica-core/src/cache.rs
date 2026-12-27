@@ -1,23 +1,27 @@
-//! Configurable Set-Associative L1 Cache Simulator with True LRU Replacement.
+//! Configurable Set-Associative L1 Cache Simulator with True LRU Replacement
+//! and O(1) Undo Records for Exact Time-Travel Rewind.
 //!
 //! # Hardware Address Splitting
 //! Every 32-bit physical address is split into three bitfields:
 //! ```text
 //! |        TAG (upper bits)        |   SET INDEX (middle)   |  BLOCK OFFSET (lower)  |
 //! ```
-//! - `block_offset`: selects the byte within a cache line (e.g., 64 B line => 6 bits).
-//! - `set_index`: selects which cache set to search (e.g., 64 sets => 6 bits).
-//! - `tag`: compared against every valid "way" in that set.
-//!
-//! Users can reconfigure cache size, line size, and associativity live in SILICA to
-//! observe cache locality, conflict misses, and thrashing directly on the GPU heatmap.
+//! Tracks both unified L1 counters (instruction fetch + data) and data-only L1 counters
+//! so data-locality workloads like Naive vs. Tiled matrix multiply can be inspected clearly.
+
+/// Distinguishes instruction fetches from data loads/stores for separate telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessKind {
+    Instruction,
+    Data,
+}
 
 /// Configuration for the simulated L1 cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
-    /// Total cache capacity in bytes (must be a power of 2, e.g., 4096 = 4 KiB).
+    /// Total cache capacity in bytes (power of 2, e.g., 4096 = 4 KiB).
     pub total_bytes: usize,
-    /// Size of each cache line in bytes (must be a power of 2, e.g., 32 or 64).
+    /// Size of each cache line in bytes (power of 2, e.g., 32 or 64).
     pub line_bytes: usize,
     /// Associativity ("ways" per set: 1 = direct-mapped, 2/4/8 = N-way set-associative).
     pub ways: usize,
@@ -25,8 +29,6 @@ pub struct CacheConfig {
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        // Default: 4 KiB L1 cache, 32-byte lines, 4-way set-associative (32 sets × 4 ways).
-        // Small enough that real 1 MiB demos visibly trigger hits, misses, and cache-tiling wins!
         Self {
             total_bytes: 4096,
             line_bytes: 32,
@@ -43,25 +45,36 @@ pub enum CacheOutcome {
 }
 
 /// A single cache line slot inside a set.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CacheLine {
     valid: bool,
     tag: u32,
-    /// Logical timestamp of most recent access (used for exact LRU eviction).
     last_used: u64,
 }
 
-/// Live L1 cache performance counters.
+/// Compact O(1) undo record capturing the exact cache slot and counters mutated by one access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheUndo {
+    slot: usize,
+    prev_line: CacheLine,
+    prev_tick: u64,
+    prev_stats: CacheStats,
+}
+
+/// Live L1 cache performance counters (unified + data-only).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub accesses: u64,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+    pub data_accesses: u64,
+    pub data_hits: u64,
+    pub data_misses: u64,
 }
 
 impl CacheStats {
-    /// Hit rate in `[0.0, 1.0]` (returns `1.0` if no accesses have occurred yet).
+    /// Unified L1 hit rate (instruction fetches + data accesses) in `[0.0, 1.0]`.
     pub fn hit_rate(&self) -> f64 {
         if self.accesses == 0 {
             1.0
@@ -69,9 +82,18 @@ impl CacheStats {
             (self.hits as f64) / (self.accesses as f64)
         }
     }
+
+    /// Data-only L1 hit rate (loads + stores, excluding instruction fetches) in `[0.0, 1.0]`.
+    pub fn data_hit_rate(&self) -> f64 {
+        if self.data_accesses == 0 {
+            1.0
+        } else {
+            (self.data_hits as f64) / (self.data_accesses as f64)
+        }
+    }
 }
 
-/// Set-associative L1 cache simulator. Cheaply cloneable for time-travel keyframes!
+/// Set-associative L1 cache simulator.
 #[derive(Debug, Clone)]
 pub struct L1Cache {
     config: CacheConfig,
@@ -79,7 +101,6 @@ pub struct L1Cache {
     offset_bits: u32,
     index_bits: u32,
     index_mask: u32,
-    /// Flat array of `num_sets * ways` cache lines (set `s`, way `w` => `s * ways + w`).
     lines: Vec<CacheLine>,
     tick: u64,
     pub stats: CacheStats,
@@ -92,7 +113,7 @@ impl Default for L1Cache {
 }
 
 impl L1Cache {
-    /// Creates a new L1 cache with the given configuration (clamps invalid values safely).
+    /// Creates a new L1 cache with power-of-two clamped geometry.
     pub fn new(mut config: CacheConfig) -> Self {
         config.line_bytes = config.line_bytes.max(4).next_power_of_two();
         config.ways = config.ways.max(1).next_power_of_two();
@@ -138,11 +159,23 @@ impl L1Cache {
         *self = Self::new(config);
     }
 
-    /// Performs a cache lookup for `addr`, updating LRU state and performance counters.
+    /// Performs a data cache lookup (convenience wrapper over `access_with_undo`).
     #[inline]
     pub fn access(&mut self, addr: u32) -> CacheOutcome {
+        self.access_with_undo(addr, AccessKind::Data).0
+    }
+
+    /// Performs a cache lookup for `addr` and returns both the outcome and an O(1) undo record.
+    #[inline]
+    pub fn access_with_undo(&mut self, addr: u32, kind: AccessKind) -> (CacheOutcome, CacheUndo) {
+        let prev_tick = self.tick;
+        let prev_stats = self.stats;
+
         self.tick += 1;
         self.stats.accesses += 1;
+        if kind == AccessKind::Data {
+            self.stats.data_accesses += 1;
+        }
 
         let set = ((addr >> self.offset_bits) & self.index_mask) as usize;
         let tag = addr >> (self.offset_bits + self.index_bits);
@@ -150,16 +183,29 @@ impl L1Cache {
 
         // 1. Search all ways in the target set for a tag hit.
         for w in 0..self.config.ways {
-            let line = &mut self.lines[base + w];
+            let slot = base + w;
+            let line = self.lines[slot];
             if line.valid && line.tag == tag {
-                line.last_used = self.tick;
+                self.lines[slot].last_used = self.tick;
                 self.stats.hits += 1;
-                return CacheOutcome::Hit { set, way: w };
+                if kind == AccessKind::Data {
+                    self.stats.data_hits += 1;
+                }
+                let undo = CacheUndo {
+                    slot,
+                    prev_line: line,
+                    prev_tick,
+                    prev_stats,
+                };
+                return (CacheOutcome::Hit { set, way: w }, undo);
             }
         }
 
-        // 2. Cache miss! Find an invalid (empty) way first, otherwise evict the LRU way.
+        // 2. Cache miss: choose an invalid way first, otherwise evict the LRU way.
         self.stats.misses += 1;
+        if kind == AccessKind::Data {
+            self.stats.data_misses += 1;
+        }
         let mut victim_way = 0;
         let mut oldest_tick = u64::MAX;
         let mut evicted = true;
@@ -181,16 +227,35 @@ impl L1Cache {
             self.stats.evictions += 1;
         }
 
-        self.lines[base + victim_way] = CacheLine {
+        let slot = base + victim_way;
+        let prev_line = self.lines[slot];
+        self.lines[slot] = CacheLine {
             valid: true,
             tag,
             last_used: self.tick,
         };
 
-        CacheOutcome::Miss {
-            set,
-            way: victim_way,
-            evicted,
-        }
+        let undo = CacheUndo {
+            slot,
+            prev_line,
+            prev_tick,
+            prev_stats,
+        };
+        (
+            CacheOutcome::Miss {
+                set,
+                way: victim_way,
+                evicted,
+            },
+            undo,
+        )
+    }
+
+    /// Reverses a single `access_with_undo` operation in O(1) time.
+    #[inline]
+    pub fn undo(&mut self, undo: &CacheUndo) {
+        self.lines[undo.slot] = undo.prev_line;
+        self.tick = undo.prev_tick;
+        self.stats = undo.prev_stats;
     }
 }
