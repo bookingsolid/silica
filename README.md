@@ -93,7 +93,7 @@ Measured via `cargo test --release` and V8 WebAssembly (`node`):
 
 ### Run Tests & Start Dev Server
 ```bash
-# 1. Run all 13 native Rust unit & showcase demo verification tests
+# 1. Run all 21 native Rust unit & showcase demo verification tests
 cargo test --release
 
 # 2. Compile zero-dependency Rust WebAssembly module

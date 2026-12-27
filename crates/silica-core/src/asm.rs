@@ -129,6 +129,59 @@ fn parse_int(tok: &str, line: usize) -> Result<i64, AsmError> {
     Ok(if neg { -val } else { val })
 }
 
+/// Parses an integer that must fit in 32 bits, as either a signed or an unsigned value
+/// (so `-1` and `0xFFFFFFFF` are both accepted and mean the same thing).
+fn parse_i32(tok: &str, line: usize) -> Result<i32, AsmError> {
+    let val = parse_int(tok, line)?;
+    if (i32::MIN as i64..=u32::MAX as i64).contains(&val) {
+        Ok(val as i32)
+    } else {
+        Err(AsmError {
+            line,
+            message: format!("Value '{}' does not fit in 32 bits", tok.trim()),
+        })
+    }
+}
+
+/// Rejects values that an instruction field cannot hold, instead of truncating them.
+fn check_range(val: i32, min: i32, max: i32, what: &str, line: usize) -> Result<i32, AsmError> {
+    if (min..=max).contains(&val) {
+        Ok(val)
+    } else {
+        Err(AsmError {
+            line,
+            message: format!("{what} {val} is out of range ({min} to {max})"),
+        })
+    }
+}
+
+/// Checks a signed 12-bit I-type or S-type immediate.
+fn check_imm12(val: i32, line: usize) -> Result<i32, AsmError> {
+    check_range(val, -2048, 2047, "Immediate", line)
+}
+
+/// Checks a PC-relative branch or jump offset, which must be even and within `min..=max`.
+fn check_offset(val: i32, min: i32, max: i32, what: &str, line: usize) -> Result<i32, AsmError> {
+    check_range(val, min, max, what, line)?;
+    if val % 2 != 0 {
+        return Err(AsmError {
+            line,
+            message: format!("{what} {val} must be even"),
+        });
+    }
+    Ok(val)
+}
+
+/// Checks a B-type branch offset (13-bit signed).
+fn check_branch(val: i32, line: usize) -> Result<i32, AsmError> {
+    check_offset(val, -4096, 4094, "Branch offset", line)
+}
+
+/// Checks a J-type jump offset (21-bit signed).
+fn check_jump(val: i32, line: usize) -> Result<i32, AsmError> {
+    check_offset(val, -1_048_576, 1_048_574, "Jump offset", line)
+}
+
 /// Parses an immediate or label symbol. For branches/jumps, returns PC-relative offset.
 fn parse_imm_or_label(
     tok: &str,
@@ -145,7 +198,7 @@ fn parse_imm_or_label(
             Ok(target as i32)
         }
     } else {
-        Ok(parse_int(trimmed, line)? as i32)
+        parse_i32(trimmed, line)
     }
 }
 
@@ -165,7 +218,7 @@ fn parse_mem_operand(tok: &str, line: usize) -> Result<(i32, u32), AsmError> {
     let offset = if off_str.is_empty() {
         0
     } else {
-        parse_int(off_str, line)? as i32
+        check_imm12(parse_i32(off_str, line)?, line)?
     };
     let rs1 = parse_reg(reg_str, line)?;
     Ok((offset, rs1))
@@ -274,7 +327,12 @@ pub fn assemble(source: &str, base_addr: u32) -> Result<AssembledProgram, AsmErr
                     message: format!("Invalid label '{label}'"),
                 });
             }
-            symbols.insert(label.to_string(), pc);
+            if symbols.insert(label.to_string(), pc).is_some() {
+                return Err(AsmError {
+                    line: line_no,
+                    message: format!("Duplicate label '{label}'"),
+                });
+            }
             s = s[colon + 1..].trim();
         }
 
@@ -418,7 +476,7 @@ pub fn assemble(source: &str, base_addr: u32) -> Result<AssembledProgram, AsmErr
             }
             "li" => {
                 require_args(&args, 2, "li", line_no)?;
-                let val = parse_int(&args[1], line_no)? as i32;
+                let val = parse_i32(&args[1], line_no)?;
                 if (-2048..=2047).contains(&val) {
                     push_instr("addi", vec![args[0].clone(), "x0".into(), val.to_string()]);
                 } else {
@@ -502,7 +560,7 @@ fn encode_instruction(
         require_args(args, 3, op, line)?;
         let rd = parse_reg(&args[0], line)?;
         let rs1 = parse_reg(&args[1], line)?;
-        let imm = parse_imm_or_label(&args[2], pc, false, symbols, line)?;
+        let imm = check_imm12(parse_imm_or_label(&args[2], pc, false, symbols, line)?, line)?;
         Ok(enc_i(imm, rs1, funct3, rd, 0b0010011))
     };
 
@@ -510,7 +568,7 @@ fn encode_instruction(
         require_args(args, 3, op, line)?;
         let rd = parse_reg(&args[0], line)?;
         let rs1 = parse_reg(&args[1], line)?;
-        let shamt = (parse_int(&args[2], line)? as u32) & 0x1F;
+        let shamt = check_range(parse_i32(&args[2], line)?, 0, 31, "Shift amount", line)? as u32;
         Ok(enc_r(funct7, shamt, rs1, funct3, rd, 0b0010011))
     };
 
@@ -532,7 +590,7 @@ fn encode_instruction(
         require_args(args, 3, op, line)?;
         let rs1 = parse_reg(&args[0], line)?;
         let rs2 = parse_reg(&args[1], line)?;
-        let imm = parse_imm_or_label(&args[2], pc, true, symbols, line)?;
+        let imm = check_branch(parse_imm_or_label(&args[2], pc, true, symbols, line)?, line)?;
         Ok(enc_b(imm, rs2, rs1, funct3, 0b1100011))
     };
 
@@ -555,25 +613,25 @@ fn encode_instruction(
         "lui" => {
             require_args(args, 2, op, line)?;
             let rd = parse_reg(&args[0], line)?;
-            let imm = parse_int(&args[1], line)? as u32;
+            let imm = check_range(parse_i32(&args[1], line)?, 0, 0xFFFFF, "Upper immediate", line)? as u32;
             Ok(enc_u(imm, rd, 0b0110111))
         }
         "auipc" => {
             require_args(args, 2, op, line)?;
             let rd = parse_reg(&args[0], line)?;
-            let imm = parse_int(&args[1], line)? as u32;
+            let imm = check_range(parse_i32(&args[1], line)?, 0, 0xFFFFF, "Upper immediate", line)? as u32;
             Ok(enc_u(imm, rd, 0b0010111))
         }
 
         // Jumps
         "jal" => {
             if args.len() == 1 {
-                let imm = parse_imm_or_label(&args[0], pc, true, symbols, line)?;
+                let imm = check_jump(parse_imm_or_label(&args[0], pc, true, symbols, line)?, line)?;
                 Ok(enc_j(imm, 1, 0b1101111))
             } else {
                 require_args(args, 2, op, line)?;
                 let rd = parse_reg(&args[0], line)?;
-                let imm = parse_imm_or_label(&args[1], pc, true, symbols, line)?;
+                let imm = check_jump(parse_imm_or_label(&args[1], pc, true, symbols, line)?, line)?;
                 Ok(enc_j(imm, rd, 0b1101111))
             }
         }
@@ -586,7 +644,7 @@ fn encode_instruction(
                 require_args(args, 3, op, line)?;
                 let rd = parse_reg(&args[0], line)?;
                 let rs1 = parse_reg(&args[1], line)?;
-                let imm = parse_int(&args[2], line)? as i32;
+                let imm = check_imm12(parse_i32(&args[2], line)?, line)?;
                 Ok(enc_i(imm, rs1, 0b000, rd, 0b1100111))
             }
         }
