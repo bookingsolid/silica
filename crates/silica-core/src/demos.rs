@@ -136,7 +136,7 @@ loop_k:
     li   t3, 0xFF000000     # opaque alpha
     or   t3, t3, t2         # R = intensity
     slli t4, t2, 7
-    andi t4, t4, 0xFF00     # G = intensity / 2
+    andi t4, t4, -256       # clear low byte: G = intensity / 2
     or   t3, t3, t4
     li   t4, 0x00800000     # B = subtle sapphire glow
     or   t3, t3, t4

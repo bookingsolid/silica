@@ -362,6 +362,97 @@ mod tests {
         assert_eq!(m.cpu.reg(10), 101);
     }
 
+    // --- ASSEMBLER DIAGNOSTIC TESTS ---
+
+    /// Asserts `src` is rejected on `line` with a message containing `needle`.
+    fn assert_asm_error(src: &str, line: usize, needle: &str) {
+        match assemble(src, 0) {
+            Ok(_) => panic!("expected an assembler error for {src:?}"),
+            Err(e) => {
+                assert_eq!(e.line, line, "wrong line for {src:?}: {e}");
+                assert!(e.message.contains(needle), "unexpected message for {src:?}: {e}");
+            }
+        }
+    }
+
+    /// Assembles `src` and decodes its first instruction.
+    fn first_instr(src: &str) -> Instruction {
+        let prog = assemble(src, 0).unwrap_or_else(|e| panic!("{src:?} should assemble: {e}"));
+        decode(u32::from_le_bytes(prog.bytes[0..4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn test_asm_rejects_out_of_range_12_bit_immediates() {
+        for src in [
+            "nop\naddi a0, x0, 5000",
+            "nop\naddi a0, x0, 2048",
+            "nop\nandi a0, a0, -2049",
+            "nop\nlw a0, 2048(sp)",
+            "nop\nsw a0, 4096(sp)",
+            "nop\njalr ra, 2048(t0)",
+            "nop\njalr ra, t0, -2049",
+        ] {
+            assert_asm_error(src, 2, "out of range");
+        }
+    }
+
+    #[test]
+    fn test_asm_accepts_12_bit_immediate_limits() {
+        assert_eq!(first_instr("addi a0, x0, 2047"), Instruction::Addi { rd: 10, rs1: 0, imm: 2047 });
+        assert_eq!(first_instr("lw a0, -2048(sp)"), Instruction::Lw { rd: 10, rs1: 2, imm: -2048 });
+        assert_eq!(first_instr("sw a0, 2047(sp)"), Instruction::Sw { rs1: 2, rs2: 10, imm: 2047 });
+        // 32-bit hex spellings of small negative numbers stay valid.
+        assert_eq!(first_instr("andi a0, a0, 0xFFFFFFF0"), Instruction::Andi { rd: 10, rs1: 10, imm: -16 });
+    }
+
+    #[test]
+    fn test_asm_rejects_out_of_range_shift_amounts() {
+        assert_asm_error("slli a0, a0, 32", 1, "out of range");
+        assert_asm_error("srai a0, a0, -1", 1, "out of range");
+        assert_eq!(first_instr("srli a0, a0, 31"), Instruction::Srli { rd: 10, rs1: 10, shamt: 31 });
+    }
+
+    #[test]
+    fn test_asm_rejects_out_of_range_upper_immediates() {
+        assert_asm_error("lui a0, 0x100000", 1, "out of range");
+        assert_asm_error("auipc a0, -1", 1, "out of range");
+        assert_eq!(first_instr("lui a0, 0xFFFFF"), Instruction::Lui { rd: 10, imm: -4096 });
+    }
+
+    #[test]
+    fn test_asm_rejects_constants_wider_than_32_bits() {
+        assert_asm_error("li a0, 0x100000000", 1, "32 bits");
+        assert_asm_error(".word -2147483649", 1, "32 bits");
+        // 2^32 + 5 must not wrap around to a valid 5.
+        assert_asm_error("addi a0, x0, 4294967301", 1, "32 bits");
+        assert_eq!(assemble(".word 0xFFFFFFFF", 0).unwrap().bytes, [0xFF; 4]);
+    }
+
+    #[test]
+    fn test_asm_rejects_unreachable_or_odd_branch_targets() {
+        assert_asm_error("beq x0, x0, end\n.zero 4092\nend: ecall", 1, "out of range");
+        assert_asm_error("start: .zero 4100\nbnez a0, start", 2, "out of range");
+        assert_asm_error("bne a0, a1, 7", 1, "even");
+
+        assert_eq!(first_instr("beq x0, x0, 4094"), Instruction::Beq { rs1: 0, rs2: 0, imm: 4094 });
+        assert_eq!(first_instr("beq x0, x0, -4096"), Instruction::Beq { rs1: 0, rs2: 0, imm: -4096 });
+    }
+
+    #[test]
+    fn test_asm_rejects_unreachable_or_odd_jump_targets() {
+        assert_asm_error("j 1048576", 1, "out of range");
+        assert_asm_error("jal ra, -1048578", 1, "out of range");
+        assert_asm_error("call 3", 1, "even");
+
+        assert_eq!(first_instr("j 1048574"), Instruction::Jal { rd: 0, imm: 1_048_574 });
+        assert_eq!(first_instr("j -1048576"), Instruction::Jal { rd: 0, imm: -1_048_576 });
+    }
+
+    #[test]
+    fn test_asm_rejects_duplicate_labels() {
+        assert_asm_error("x: nop\nx: nop\nj x", 2, "Duplicate label 'x'");
+    }
+
     // --- CURATED SHOWCASE DEMO VERIFICATION TESTS ---
 
     #[test]
