@@ -1,89 +1,33 @@
 /**
- * Built-in Live Benchmark Suite: Pure JS vs. Rust-WASM & Canvas 2D vs. WebGPU.
- *
- * Gives any hiring manager or staff engineer verifiable, apples-to-apples speedups
- * measured live on their own hardware in under 1 second!
+ * Apples-to-apples live benchmark harness for SILICA:
+ * 1. Executes the exact same assembled RV32IM MatMul binary (all 335,980 cycles,
+ *    4-way LRU L1 cache, 4 KiB CoW paged RAM, heat map, keyframes, and delta log)
+ *    in both Rust-WASM and a feature-equivalent pure TypeScript/JS RV32IM engine,
+ *    verifying identical output checksums (`a0 == C[0]`).
+ * 2. Compares WebGPU WGSL (timed to actual GPU completion via `onSubmittedWorkDone()`)
+ *    against CPU Canvas 2D across all 512×512 Hilbert cells.
  */
 
-import { GRID_SIZE, hilbertXY2D } from '../gpu/hilbert';
 import { SilicaRenderer } from '../gpu/engine';
+import { GRID_SIZE, hilbertXY2D } from '../gpu/hilbert';
 import { SilicaClient } from '../wasm/silica';
+import { runEquivalentJsRv32 } from './js_rv32';
 
 export interface BenchmarkReport {
   workloadCycles: number;
+  checksumMatch: boolean;
   jsVmMs: number;
   jsVmMips: number;
   wasmVmMs: number;
   wasmVmMips: number;
-  vmSpeedup: number;
+  vmRatio: number; // > 1.0 means Rust-WASM is faster than JS
   canvas2dMsPerFrame: number;
   webgpuMsPerFrame: number;
-  gpuSpeedup: number;
+  gpuRatio: number; // > 1.0 means WebGPU is faster than Canvas 2D
   backend: 'webgpu' | 'canvas2d';
 }
 
-/**
- * Minimal pure-JavaScript RV32IM fetch-decode-execute reference loop + direct L1 cache lookup,
- * running the exact same instruction workload shape as SILICA's Rust-WASM core.
- */
-function runPureJsRv32Benchmark(cycles: number): number {
-  const regs = new Int32Array(32);
-  const ram = new Uint32Array(65536);
-  const cacheTags = new Int32Array(128).fill(-1);
-  let pc = 0;
-  let hits = 0;
-
-  // Synthesize an identical inner-loop instruction stream (LW + LW + MUL + ADD + ADDI + BNE)
-  const prog = new Uint32Array([
-    0x0001a283, // lw t0, 0(gp)
-    0x00022303, // lw t1, 0(tp)
-    0x026283b3, // mul t2, t0, t1
-    0x00750533, // add a0, a0, t2
-    0x00418193, // addi gp, gp, 4
-    0xfe0296e3, // bne t0, zero, -20
-  ]);
-
-  const t0 = performance.now();
-  for (let c = 0; c < cycles; c++) {
-    const word = prog[(pc >>> 2) % 6];
-    const opcode = word & 0x7f;
-    const rd = (word >>> 7) & 31;
-    const funct3 = (word >>> 12) & 7;
-    const rs1 = (word >>> 15) & 31;
-    const rs2 = (word >>> 20) & 31;
-    const funct7 = word >>> 25;
-
-    if (opcode === 0x03) {
-      // Load word + simulated L1 tag check
-      const addr = (regs[rs1] + (word >> 20)) & 0x3ffff;
-      const set = (addr >>> 5) & 127;
-      const tag = addr >>> 12;
-      if (cacheTags[set] === tag) hits++;
-      else cacheTags[set] = tag;
-      if (rd !== 0) regs[rd] = ram[addr >>> 2];
-      pc += 4;
-    } else if (opcode === 0x13) {
-      const imm = word >> 20;
-      if (rd !== 0) regs[rd] = (regs[rs1] + imm) | 0;
-      pc += 4;
-    } else if (opcode === 0x33) {
-      let res = 0;
-      if (funct7 === 1 && funct3 === 0) res = Math.imul(regs[rs1], regs[rs2]);
-      else res = (regs[rs1] + regs[rs2]) | 0;
-      if (rd !== 0) regs[rd] = res;
-      pc += 4;
-    } else if (opcode === 0x63) {
-      pc = 0;
-    } else {
-      pc += 4;
-    }
-  }
-  // Keep compiler from dead-code eliminating `hits`
-  if (hits === -1) console.log(regs[10]);
-  return performance.now() - t0;
-}
-
-/** Measures CPU-side Canvas 2D software rendering of all 262,144 Hilbert cells (3 frames). */
+/** Measures CPU-side Canvas 2D software rendering of all 512×512 Hilbert cells using a precomputed LUT. */
 function benchmarkCanvas2DHilbert(heat: Uint32Array): number {
   const off = document.createElement('canvas');
   off.width = GRID_SIZE;
@@ -91,20 +35,25 @@ function benchmarkCanvas2DHilbert(heat: Uint32Array): number {
   const ctx = off.getContext('2d')!;
   const img = ctx.createImageData(GRID_SIZE, GRID_SIZE);
   const data = img.data;
-  const frames = 3;
+  const lut = new Uint32Array(GRID_SIZE * GRID_SIZE);
+  for (let y = 0; y < GRID_SIZE; y++) {
+    const row = y * GRID_SIZE;
+    for (let x = 0; x < GRID_SIZE; x++) {
+      lut[row + x] = hilbertXY2D(GRID_SIZE, x, y);
+    }
+  }
 
+  const frames = 5;
+  const total = GRID_SIZE * GRID_SIZE;
   const t0 = performance.now();
   for (let f = 0; f < frames; f++) {
-    for (let y = 0; y < GRID_SIZE; y++) {
-      for (let x = 0; x < GRID_SIZE; x++) {
-        const idx = hilbertXY2D(GRID_SIZE, x, y);
-        const packed = heat[idx];
-        const p = (y * GRID_SIZE + x) * 4;
-        data[p] = (packed >> 8) & 0xff;
-        data[p + 1] = packed & 0xff;
-        data[p + 2] = (packed >> 16) & 0xff;
-        data[p + 3] = 255;
-      }
+    for (let i = 0; i < total; i++) {
+      const packed = heat[lut[i]];
+      const p = i << 2;
+      data[p] = (packed >> 8) & 0xff;
+      data[p + 1] = packed & 0xff;
+      data[p + 2] = (packed >> 16) & 0xff;
+      data[p + 3] = 255;
     }
     ctx.putImageData(img, 0, 0);
   }
@@ -115,43 +64,53 @@ export async function runLiveBenchmark(
   wasmUrl: string,
   renderer: SilicaRenderer,
 ): Promise<BenchmarkReport> {
-  // Spawn an isolated fresh WASM VM so we don't disturb the user's active timeline!
   const benchVm = await SilicaClient.create(wasmUrl);
-  benchVm.loadDemo(0); // Naive 32x32 MatMul (~370k cycles)
+  try {
+    benchVm.loadDemo(0); // Naive 32×32 MatMul (335,980 cycles)
+    const programBytes = benchVm.readRamCopy(0, 2048);
 
-  const tWasm0 = performance.now();
-  const executed = benchVm.runCycles(500_000);
-  const wasmVmMs = Math.max(0.01, performance.now() - tWasm0);
-  const wasmVmMips = executed / (wasmVmMs * 1000);
+    const tWasm0 = performance.now();
+    const executed = benchVm.runCycles(500_000);
+    const wasmVmMs = Math.max(0.01, performance.now() - tWasm0);
+    const wasmA0 = benchVm.getRegsView()[10] >>> 0;
+    const wasmVmMips = executed / (wasmVmMs * 1000);
 
-  // Run exact same cycle count in pure JS reference VM
-  const jsVmMs = Math.max(0.01, runPureJsRv32Benchmark(executed));
-  const jsVmMips = executed / (jsVmMs * 1000);
+    // Execute the exact same assembled RV32IM program in the feature-equivalent JS VM
+    const jsRes = runEquivalentJsRv32(programBytes, 500_000);
+    const jsVmMs = jsRes.ms;
+    const jsVmMips = jsRes.cycles / (jsVmMs * 1000);
+    const checksumMatch = jsRes.cycles === executed && jsRes.a0 === wasmA0;
 
-  // Measure Canvas 2D vs active WebGPU renderer across 262,144 Hilbert cells
-  const heat = benchVm.getHeatMapView();
-  const canvas2dMsPerFrame = Math.max(0.05, benchmarkCanvas2DHilbert(heat));
+    // Measure Canvas 2D vs WebGPU (timed to actual GPU completion via onSubmittedWorkDone!)
+    const heat = benchVm.getHeatMapView();
+    const canvas2dMsPerFrame = Math.max(0.05, benchmarkCanvas2DHilbert(heat));
 
-  let webgpuMsPerFrame = canvas2dMsPerFrame;
-  if (renderer.backend === 'webgpu') {
-    const gpuFrames = 10;
-    const tGpu0 = performance.now();
-    for (let i = 0; i < gpuFrames; i++) {
-      renderer.render(heat, 0);
+    let webgpuMsPerFrame = canvas2dMsPerFrame;
+    if (renderer.backend === 'webgpu') {
+      await renderer.waitGpuDone();
+      const gpuFrames = 10;
+      const tGpu0 = performance.now();
+      for (let i = 0; i < gpuFrames; i++) {
+        renderer.render(heat, 0, true);
+      }
+      await renderer.waitGpuDone();
+      webgpuMsPerFrame = Math.max(0.05, (performance.now() - tGpu0) / gpuFrames);
     }
-    webgpuMsPerFrame = Math.max(0.05, (performance.now() - tGpu0) / gpuFrames);
-  }
 
-  return {
-    workloadCycles: executed,
-    jsVmMs,
-    jsVmMips,
-    wasmVmMs,
-    wasmVmMips,
-    vmSpeedup: jsVmMs / wasmVmMs,
-    canvas2dMsPerFrame,
-    webgpuMsPerFrame,
-    gpuSpeedup: canvas2dMsPerFrame / webgpuMsPerFrame,
-    backend: renderer.backend,
-  };
+    return {
+      workloadCycles: executed,
+      checksumMatch,
+      jsVmMs,
+      jsVmMips,
+      wasmVmMs,
+      wasmVmMips,
+      vmRatio: jsVmMs / wasmVmMs,
+      canvas2dMsPerFrame,
+      webgpuMsPerFrame,
+      gpuRatio: canvas2dMsPerFrame / webgpuMsPerFrame,
+      backend: renderer.backend,
+    };
+  } finally {
+    benchVm.dispose();
+  }
 }

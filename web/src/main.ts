@@ -571,29 +571,40 @@ async function boot(): Promise<void> {
     (btnRunBench as HTMLButtonElement).disabled = true;
     try {
       const r = await runLiveBenchmark(wasmUrl, renderer);
+      const vmHeadline =
+        r.vmRatio >= 1.0
+          ? `${r.vmRatio.toFixed(2)}× FASTER`
+          : `${(1 / r.vmRatio).toFixed(2)}× SLOWER`;
+      const vmColor = r.vmRatio >= 1.0 ? '#34d399' : '#d9a75a';
+      const gpuHeadline =
+        r.backend !== 'webgpu'
+          ? 'N/A (2D)'
+          : r.gpuRatio >= 1.0
+            ? `${r.gpuRatio.toFixed(1)}× FASTER`
+            : `${(1 / r.gpuRatio).toFixed(1)}× SLOWER`;
       benchBody.innerHTML = `
         <div class="bench-grid">
           <div class="bench-card">
-            <div class="metric-label">RUST-WASM VS PURE JS VM</div>
-            <div class="bench-big">${r.vmSpeedup.toFixed(2)}× FASTER</div>
+            <div class="metric-label">RUST-WASM VS EQUIVALENT JS VM</div>
+            <div class="bench-big" style="color:${vmColor}">${vmHeadline}</div>
             <div style="color:#8b9bb4;line-height:1.6;">
               Rust-WASM: <b style="color:#22d3ee">${r.wasmVmMips.toFixed(1)} MIPS</b> (${r.wasmVmMs.toFixed(2)} ms)<br/>
               Pure JS VM: <b>${r.jsVmMips.toFixed(1)} MIPS</b> (${r.jsVmMs.toFixed(2)} ms)<br/>
-              Workload: ${r.workloadCycles.toLocaleString()} RV32IM cycles
+              Workload: ${r.workloadCycles.toLocaleString()} cycles · Checksum: ${r.checksumMatch ? 'MATCH' : 'DIFF'}
             </div>
           </div>
           <div class="bench-card">
-            <div class="metric-label">WEBGPU VS CANVAS 2D (262K CELLS)</div>
-            <div class="bench-big">${r.backend === 'webgpu' ? `${r.gpuSpeedup.toFixed(1)}× FASTER` : 'N/A (2D)'}</div>
+            <div class="metric-label">WEBGPU VS CANVAS 2D (512² HILBERT)</div>
+            <div class="bench-big">${gpuHeadline}</div>
             <div style="color:#8b9bb4;line-height:1.6;">
-              WebGPU WGSL: <b style="color:#ffd37d">${r.webgpuMsPerFrame.toFixed(2)} ms/frame</b><br/>
-              Canvas 2D CPU: <b>${r.canvas2dMsPerFrame.toFixed(2)} ms/frame</b><br/>
-              Hilbert Order-9 (512 × 512 words)
+              WebGPU (completed): <b style="color:#ffd37d">${r.webgpuMsPerFrame.toFixed(2)} ms/frame</b><br/>
+              Canvas 2D (LUT): <b>${r.canvas2dMsPerFrame.toFixed(2)} ms/frame</b><br/>
+              Timed via <code>queue.onSubmittedWorkDone()</code>
             </div>
           </div>
         </div>
         <div style="font-size:10.5px;color:#8b9bb4;">
-          Note: Rust-WASM runs the <b>full</b> RV32IM ISA + 4 KiB CoW keyframe snapshots + LRU L1 cache + reverse delta log; Pure JS runs a minimal 6-opcode reference loop!
+          Both VMs execute the exact same assembled 32×32 MatMul RV32IM binary with 4-way LRU L1 cache, 4 KiB CoW paged RAM, heat map, keyframes, and delta logging.
         </div>
       `;
     } finally {
