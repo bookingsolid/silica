@@ -180,36 +180,45 @@ async function boot(): Promise<void> {
     const cycle = vm.cycle();
     const maxCycle = Math.max(vm.maxCycle(), 1);
     const halted = vm.halted();
+    const trapped = vm.trapped();
 
     cycleSlider.max = String(maxCycle);
     cycleSlider.value = String(cycle);
     cycleReadout.textContent = `CYCLE ${cycle.toLocaleString()} / ${vm.maxCycle().toLocaleString()}`;
 
     const faults = vm.faultCount();
-    statusBadge.textContent = halted
-      ? `HALTED${faults > 0 ? ` · ${faults} FAULT${faults > 1 ? 'S' : ''}` : ''}`
-      : playing
-        ? `RUNNING${faults > 0 ? ` · ${faults} FAULT${faults > 1 ? 'S' : ''}` : ''}`
-        : `PAUSED${faults > 0 ? ` · ${faults} FAULT${faults > 1 ? 'S' : ''}` : ''}`;
+    const faultSuffix = faults > 0 ? ` · ${faults} FAULT${faults > 1 ? 'S' : ''}` : '';
+    if (trapped) {
+      statusBadge.textContent = `TRAP: ${vm.trapMessage()}${faultSuffix}`;
+      statusBadge.style.color = '#ff2d4f';
+    } else {
+      statusBadge.style.color = halted ? '#34d399' : '#ffd37d';
+      statusBadge.textContent = halted
+        ? `HALTED${faultSuffix}`
+        : playing
+          ? `RUNNING${faultSuffix}`
+          : `PAUSED${faultSuffix}`;
+    }
 
-    // CoW Profiler HUD (O(1) cached in Rust!)
+    // CoW Profiler HUD
     const kf = vm.keyframeCount();
     const pages = vm.cowUniquePages();
     profCow.textContent = `${kf} KF / ${(pages * 4).toLocaleString()} KB`;
 
-    // Skip heavy disassembly & register DOM updates while mobile Inspector drawer is closed!
+    // Skip disassembly & register DOM updates while mobile Inspector drawer is closed
     if (!isInspectorVisible()) {
       inspectorDirty = false;
       return;
     }
 
-    // L1 Cache telemetry
+    // L1 Cache telemetry (Data-only hit rate prominently + Unified total)
     const cs = vm.cacheStats();
-    const pct = (cs.hitRate * 100).toFixed(2);
-    cacheHitPct.textContent = `${pct}% HIT`;
-    cacheBarFill.style.width = `${Math.max(0, Math.min(100, cs.hitRate * 100))}%`;
-    cacheHitsEl.textContent = cs.hits.toLocaleString();
-    cacheMissesEl.textContent = cs.misses.toLocaleString();
+    const dataPct = (cs.dataHitRate * 100).toFixed(2);
+    const totalPct = (cs.hitRate * 100).toFixed(2);
+    cacheHitPct.textContent = `${dataPct}% DATA · ${totalPct}% ALL`;
+    cacheBarFill.style.width = `${Math.max(0, Math.min(100, cs.dataHitRate * 100))}%`;
+    cacheHitsEl.textContent = cs.dataHits.toLocaleString();
+    cacheMissesEl.textContent = cs.dataMisses.toLocaleString();
     cacheEvictEl.textContent = cs.evictions.toLocaleString();
 
     // Disassembly window centered on PC
@@ -376,7 +385,7 @@ async function boot(): Promise<void> {
 
   // Transport & Time-Travel Scrubber
   btnPlay.addEventListener('click', () => {
-    if (vm.halted()) {
+    if (vm.halted() || vm.trapped()) {
       vm.seek(0);
       renderer.clearThermal();
       syncMmioCanvas(true);
@@ -398,7 +407,10 @@ async function boot(): Promise<void> {
   btnStepFwd.addEventListener('click', () => {
     playing = false;
     updatePlayButton();
-    vm.step();
+    const rc = vm.step();
+    if (rc < 0) {
+      showToast(`CPU TRAP: ${vm.trapMessage() || vm.lastError()}`, true);
+    }
     syncMmioCanvas();
     refreshInspector();
   });
@@ -601,11 +613,19 @@ async function boot(): Promise<void> {
 
     let executed = 0;
     const tW0 = performance.now();
-    if (playing && !vm.halted()) {
+    if (playing && !vm.halted() && !vm.trapped()) {
       executed = vm.runCycles(cyclesPerFrame);
-      if (vm.halted()) {
+      if (vm.trapped()) {
         playing = false;
         updatePlayButton();
+        inspectorDirty = true;
+        refreshInspector();
+        showToast(`CPU TRAP: ${vm.trapMessage() || vm.lastError()}`, true);
+      } else if (vm.halted()) {
+        playing = false;
+        updatePlayButton();
+        inspectorDirty = true;
+        refreshInspector();
         showToast(`Halted cleanly at cycle ${vm.cycle().toLocaleString()}`);
       }
     }
@@ -737,8 +757,8 @@ function buildLayoutHTML(demos: DemoMeta[], wasmBytes: number): string {
               </div>
               <div class="cache-bar-track"><div id="cache-bar-fill" class="cache-bar-fill"></div></div>
               <div class="cache-stats-row">
-                <div class="mini-stat"><span class="k">HITS</span><span id="cache-hits" class="v" style="color:#34d399">0</span></div>
-                <div class="mini-stat"><span class="k">MISSES</span><span id="cache-misses" class="v" style="color:#ff2d4f">0</span></div>
+                <div class="mini-stat"><span class="k">DATA HITS</span><span id="cache-hits" class="v" style="color:#34d399">0</span></div>
+                <div class="mini-stat"><span class="k">DATA MISSES</span><span id="cache-misses" class="v" style="color:#ff2d4f">0</span></div>
                 <div class="mini-stat"><span class="k">EVICTIONS</span><span id="cache-evict" class="v" style="color:#d9a75a">0</span></div>
               </div>
               <div class="cache-config-grid">
@@ -775,7 +795,7 @@ function buildLayoutHTML(demos: DemoMeta[], wasmBytes: number): string {
             </div>
 
             <div>
-              <div class="section-hdr"><span>REGISTERS (x0–x31)</span><span>ZERO-COPY</span></div>
+              <div class="section-hdr"><span>REGISTERS (x0–x31)</span><span>WASM VIEW</span></div>
               <div id="regs-grid" class="regs-grid"></div>
             </div>
           </div>
